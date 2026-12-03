@@ -1,0 +1,14 @@
+[
+  {
+    "property": "zen.tree-tabs.enabled",
+    "type": "checkbox",
+    "label": "Enable manual folders in the unpinned tab list",
+    "default": true
+  },
+  {
+    "property": "zen.tree-tabs.debug",
+    "type": "checkbox",
+    "label": "Log initialization to the Browser Console",
+    "default": false
+  }
+]

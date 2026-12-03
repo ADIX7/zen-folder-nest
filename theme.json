@@ -1,0 +1,19 @@
+{
+  "id": "zen-folder-nest",
+  "name": "Zen Folder Nest",
+  "description": "Manual, nestable folders with drag-and-drop for unpinned tabs in Zen's native sidebar.",
+  "scripts": {
+    "zen-tree-tabs.uc.js": {
+      "include": ["chrome://browser/content/browser.xhtml"]
+    }
+  },
+  "style": {
+    "chrome": "userChrome.css"
+  },
+  "preferences": "preferences.json",
+  "homepage": "https://github.com/ADIX7/zen-folder-nest",
+  "author": "ADIX7",
+  "version": "0.1.0",
+  "tags": ["Zen Browser", "Vertical Tabs", "Tree Style Tabs"],
+  "fork": ["zen"]
+}
