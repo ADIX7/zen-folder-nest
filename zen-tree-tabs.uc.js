@@ -11,6 +11,91 @@
   const uuid = () => Services.uuid.generateUUID().toString();
   const childrenOf = (state, parent) => state.order.filter(id => state.items[id]?.parent === parent);
 
+  const ORDER_LABEL = "Organize Tab with AI";
+  const ORDERING_ATTR = "ztt-ordering";
+  const MATCH_THRESHOLD = 0.68;
+  const MATCH_MARGIN = 0.04;
+  const AI_TIMEOUT = 120_000;
+
+  function tabTopic(tab) {
+    const title = tab.label?.replace(/\s+/g, " ").trim().slice(0, 180);
+    const uri = tab.linkedBrowser?.currentURI;
+    const host = uri?.schemeIs("https") || uri?.schemeIs("http") ? uri.displayHost : "";
+    return [title, host].filter(Boolean).join(" — ");
+  }
+
+  function embeddingRows(result, count) {
+    const output = result?.output ?? result;
+    let rows = output;
+    const { data, dims } = output ?? {};
+    if (dims?.length === 2 && dims[0] === count && dims[1] > 0 && data?.length === count * dims[1]) {
+      rows = Array.from({ length: count }, (_, i) => data.slice(i * dims[1], (i + 1) * dims[1]));
+    }
+    if (count === 1 && (typeof rows?.[0] === "number" || dims?.length === 1)) rows = [data ?? rows];
+    if (!Array.isArray(rows) || rows.length !== count) throw new Error("Unexpected embeddings");
+    const vectors = rows.map(row => {
+      let values = row?.embedding ?? row?.data ?? row;
+      if (values?.length === 1 && typeof values[0] !== "number") values = values[0];
+      const vector = Array.from(values ?? []);
+      const norm = Math.hypot(...vector);
+      if (!vector.every(Number.isFinite) || !Number.isFinite(norm) || norm === 0) {
+        throw new Error("Invalid embedding");
+      }
+      return vector.map(value => value / norm);
+    });
+    if (vectors.some(vector => vector.length !== vectors[0].length)) throw new Error("Mismatched embeddings");
+    return vectors;
+  }
+
+  class TabOrderAI {
+    #engines = new Map();
+
+    async #run(taskName, modelId, args, options) {
+      const { createEngine } = ChromeUtils.importESModule("chrome://global/content/ml/EngineProcess.sys.mjs");
+      if (!this.#engines.has(taskName)) {
+        this.#engines.set(taskName, createEngine({ taskName, modelId, modelHub: "huggingface", engineId: `ztt-${taskName}` }));
+      }
+      let timer;
+      try {
+        const run = this.#engines.get(taskName).then(engine => engine.run({ args, options }));
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Local AI timed out")), AI_TIMEOUT);
+        });
+        return await Promise.race([run, timeout]);
+      } catch (error) {
+        this.#engines.delete(taskName);
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async match(topic, folders) {
+      if (!folders.length) return null;
+      const texts = [topic, ...folders.map(folder => folder.text)];
+      const result = await this.#run("feature-extraction", "Mozilla/smart-tab-embedding", [texts], {
+        pooling: "mean", normalize: true,
+      });
+      const [source, ...vectors] = embeddingRows(result, texts.length);
+      const ranked = vectors.map((vector, i) => ({
+        id: folders[i].id,
+        score: vector.reduce((sum, value, j) => sum + value * source[j], 0),
+      })).sort((a, b) => b.score - a.score);
+      const [best, second] = ranked;
+      if (best.score < MATCH_THRESHOLD || (second && best.score - second.score < MATCH_MARGIN)) return null;
+      return best.id;
+    }
+
+    async name(topic) {
+      const input = `Topic from keywords: titles: \n${topic}`;
+      const result = await this.#run("text2text-generation", "Mozilla/smart-tab-topic", [input], { max_new_tokens: 12 });
+      const raw = (result?.output ?? result)?.[0]?.generated_text;
+      const name = raw?.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.slice(0, 64).trim();
+      if (!name || !/[\p{L}\p{N}]/u.test(name)) throw new Error("No usable folder name");
+      return name;
+    }
+  }
+
   class ZenTreeTabs {
     #listeners = new AbortController();
     #headers = new Map();
@@ -21,6 +106,10 @@
     #drag = null;
     #folderMenu;
     #newFolder;
+    #orderTabItem;
+    #orderAI = new TabOrderAI();
+    #orderingTab = null;
+    #revision = 0;
 
     constructor() {
       try {
@@ -84,6 +173,7 @@
     }
 
     #save() {
+      this.#revision++;
       SessionStore.setCustomWindowValue(window, STATE_KEY, JSON.stringify(this.#states));
       this.#schedule();
     }
@@ -117,8 +207,11 @@
     #reveal(tab) {
       if (!this.enabled || !this.#eligible(tab)) return;
       const state = this.#state();
+      if (this.#expandAncestors(state, state.items[this.#ids.get(tab)]?.parent)) this.#save();
+    }
+
+    #expandAncestors(state, folder) {
       let changed = false;
-      let folder = state.items[this.#ids.get(tab)]?.parent;
       while (state.items[folder]?.folder) {
         const item = state.items[folder];
         if (item.collapsed) {
@@ -127,7 +220,7 @@
         }
         folder = item.parent;
       }
-      if (changed) this.#save();
+      return changed;
     }
 
     // Seed untracked tabs in native order, preserving the position of existing folder rows.
@@ -347,6 +440,87 @@
       this.#save();
     }
 
+    #folderTopics(strip, state, source) {
+      const samples = new Map();
+      for (const tab of strip.children) {
+        if (tab === source || !this.#eligible(tab, strip)) continue;
+        const id = this.#ids.get(tab) || SessionStore.getCustomTabValue(tab, TAB_ID);
+        const parent = state.items[id]?.parent;
+        if (!state.items[parent]?.folder) continue;
+        if (!samples.has(parent)) samples.set(parent, new Set());
+        const topics = samples.get(parent);
+        if (topics.size >= 3) continue;
+        const topic = tabTopic(tab);
+        if (topic) topics.add(topic);
+      }
+      return state.order.filter(id => state.items[id]?.folder).map(id => {
+        const path = [];
+        for (let cursor = id; state.items[cursor]?.folder; cursor = state.items[cursor].parent) {
+          path.unshift(state.items[cursor].name);
+        }
+        const text = [path.join(" > "), ...(samples.get(id) ?? [])].filter(Boolean).join("\n");
+        return { id, text };
+      });
+    }
+
+    async #orderTab(tab) {
+      const strip = this.#strip();
+      if (this.#orderingTab || !this.enabled || PrivateBrowsingUtils.isWindowPrivate(window) || !this.#eligible(tab, strip)) return;
+      if (!Services.prefs.getBoolPref("browser.ml.enable", false)) {
+        Services.prompt.alert(window, ORDER_LABEL, "Enable browser.ml.enable in about:config to use local AI.");
+        return;
+      }
+      const state = this.#state(strip);
+      const revision = this.#revision;
+      const url = tab.linkedBrowser?.currentURI?.spec;
+      const title = tab.label;
+      const topic = tabTopic(tab);
+      if (!topic) return;
+      const isCurrent = () => !this.#listeners.signal.aborted && this.enabled && this.#revision === revision &&
+        strip === this.#strip() && this.#eligible(tab, strip) && tab.linkedBrowser?.currentURI?.spec === url && tab.label === title;
+
+      this.#orderingTab = tab;
+      tab.setAttribute(ORDERING_ATTR, "");
+      try {
+        let destination = await this.#orderAI.match(topic, this.#folderTopics(strip, state, tab));
+        if (!isCurrent()) return;
+        const name = destination ? null : await this.#orderAI.name(topic);
+        if (!isCurrent()) return;
+
+        this.#collect(strip, state);
+        const id = this.#id(tab);
+        // Reuse an identically named root folder rather than creating a duplicate.
+        if (name) {
+          destination = childrenOf(state, null).find(child => state.items[child].folder &&
+            state.items[child].name.toLowerCase() === name.toLowerCase());
+        }
+        if (destination && destination === state.items[id].parent) return;
+        if (!destination) {
+          let root = id;
+          while (state.items[state.items[root].parent]?.folder) root = state.items[root].parent;
+          destination = uuid();
+          state.items[destination] = { folder: true, name, parent: null, collapsed: false };
+          this.#insert(state, destination, root, "before");
+        }
+        state.items[id].parent = destination;
+        this.#insert(state, id, null, "inside");
+        if (tab.selected) this.#expandAncestors(state, destination);
+        this.#save();
+        return;
+      } catch (error) {
+        if (!isCurrent()) return;
+        console.error(`[ztt] ${ORDER_LABEL} failed`, error);
+      } finally {
+        this.#clearOrderingTab();
+      }
+      Services.prompt.alert(window, ORDER_LABEL, "Local AI couldn't organize this tab. Try again or check the Browser Console.");
+    }
+
+    #clearOrderingTab() {
+      this.#orderingTab?.removeAttribute(ORDERING_ATTR);
+      this.#orderingTab = null;
+    }
+
     #setupMenus() {
       const addItem = (menu, label, action) => {
         const item = document.createXULElement("menuitem");
@@ -358,8 +532,13 @@
       const tabMenu = document.getElementById("tabContextMenu");
       this.#newFolder = addItem(tabMenu, "New Unpinned Folder…", () => this.#createFolder({ tab: TabContextMenu.contextTab }));
       this.#newFolder.id = "ztt-new-unpinned-folder";
+      this.#orderTabItem = addItem(tabMenu, ORDER_LABEL, () => this.#orderTab(TabContextMenu.contextTab));
+      this.#orderTabItem.id = "ztt-order-tab";
       this.#on(tabMenu, "popupshowing", () => {
-        this.#newFolder.hidden = !this.enabled || PrivateBrowsingUtils.isWindowPrivate(window) || !this.#eligible(TabContextMenu.contextTab);
+        const hidden = !this.enabled || PrivateBrowsingUtils.isWindowPrivate(window) || !this.#eligible(TabContextMenu.contextTab);
+        this.#newFolder.hidden = hidden;
+        this.#orderTabItem.hidden = hidden;
+        this.#orderTabItem.disabled = !!this.#orderingTab;
       });
       this.#folderMenu = document.createXULElement("menupopup");
       this.#folderMenu.id = "ztt-folder-menu";
@@ -399,12 +578,14 @@
 
     destroy() {
       this.#listeners.abort();
+      this.#clearOrderingTab();
       Services.prefs.removeObserver(`${PREF}enabled`, this.#prefChanged);
       window.cancelAnimationFrame(this.#frame);
       this.#clearDrag();
       for (const header of this.#headers.values()) header.remove();
       this.#folderMenu?.remove();
       this.#newFolder?.remove();
+      this.#orderTabItem?.remove();
       for (const tab of gBrowser.tabs) this.#clearTab(tab);
     }
   }
